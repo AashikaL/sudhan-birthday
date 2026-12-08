@@ -60,6 +60,7 @@ button { font: inherit; color: inherit; border: 0; background: none; cursor: poi
 /* ---------- scenes & captions ---------- */
 .scene { position: relative; }
 #s-gift { height: 100vh; height: 100svh; }
+#s-gift.tall { height: var(--h); } /* room for the cupid arrow scroll */
 .scene.tall { height: var(--h); }
 .sticky { position: sticky; top: 0; height: 100vh; height: 100svh; pointer-events: none; }
 .sticky button, .sticky .btn { pointer-events: auto; }

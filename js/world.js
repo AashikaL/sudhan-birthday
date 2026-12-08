@@ -20,6 +20,7 @@ const HI_Z = -26, FR_Z = -50, TUN_A = -62, TUN_B = -122, CAKE_Z = -150, FIN_Z = 
 // camera path: p = section index + progress inside that section
 const KEYS = [
   { p: 0, pos: V(0, 1.5, 9.2), look: V(0, 0.55, 0) },
+  { p: 0.34, pos: V(0, 1.35, 7.4), look: V(0, 0.5, 0) }, // slow push-in while cupid's arrow flies
   { p: 0.55, pos: V(0, 3.6, 1.2), look: V(0, 0.4, -14) },
   { p: 1.0, pos: V(0, 0.2, -17.5), look: V(0, 0, HI_Z) },
   { p: 1.62, pos: V(0, 0, -19.4), look: V(0, 0, HI_Z) },
@@ -236,9 +237,15 @@ export function createWorld(canvas, { photos }) {
     scene.add(p);
     return p;
   })();
-  function fireBurst() {
+  function fireBurst(at = null) {
     const pos = burst.geometry.attributes.position.array, vel = burst.userData.vel;
     for (let i = 0; i < BURST; i++) {
+      if (at) { // radial pop (arrow hitting the heart)
+        const d = tmpB.randomDirection(), sp = rand(1.5, 5);
+        pos.set([at.x + d.x * 0.3, at.y + d.y * 0.3, at.z + d.z * 0.3], i * 3);
+        vel.set([d.x * sp, d.y * sp + 2, d.z * sp], i * 3);
+        continue;
+      }
       pos.set([rand(-0.6, 0.6), 0.8, rand(-0.6, 0.6)], i * 3);
       const a = rand(0, Math.PI * 2), sp = rand(2, 7);
       vel.set([Math.cos(a) * sp * 0.6, rand(4, 11), Math.sin(a) * sp * 0.6 + 1.5], i * 3);
@@ -246,6 +253,179 @@ export function createWorld(canvas, { photos }) {
     burst.geometry.attributes.position.needsUpdate = true;
     burst.userData.life = 3;
     burst.material.opacity = 1;
+  }
+
+  // ---------- 1b. cupid: a heart rises from the box, scrolling shoots an arrow through it ----------
+  const tmpB = V(0, 0, 0);
+  const cupid = new THREE.Group();
+  cupid.visible = false;
+  scene.add(cupid);
+  const heartRoot = new THREE.Group(); // pulse / intro scale lives here
+  const bigHeart = new THREE.Mesh(heartGeometry(), new THREE.MeshPhysicalMaterial({
+    color: 0xd42a63, roughness: 0.2, clearcoat: 1, clearcoatRoughness: 0.05, sheen: 0.35, sheenColor: new THREE.Color(0xffc6dd),
+    emissive: 0x8a0f3c, emissiveIntensity: 0.35,
+  }));
+  bigHeart.scale.setScalar(1.45);
+  heartRoot.add(bigHeart);
+  const heartGlow = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture('rgba(255,150,195,0.9)', 'rgba(255,120,180,0)'), transparent: true, opacity: 0.5, depthWrite: false }));
+  heartGlow.scale.setScalar(2.6);
+  heartGlow.position.z = -0.4;
+  heartRoot.add(heartGlow);
+  cupid.add(heartRoot);
+  const arrow = new THREE.Group(); // points along +X, origin at shaft centre
+  {
+    const gold = new THREE.MeshPhysicalMaterial({ color: 0xf3c96b, metalness: 0.7, roughness: 0.25, clearcoat: 1, emissive: 0x6a4a10, emissiveIntensity: 0.35 });
+    // shaft runs from the nock (x = -1.05) to the tip (x = 2.1), long enough to show through the heart
+    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 3.15, 12), gold);
+    shaft.rotation.z = Math.PI / 2;
+    shaft.position.x = 0.525;
+    arrow.add(shaft);
+    // heart-shaped arrow tip, cupid style
+    const head = new THREE.Mesh(heartGeometry(), new THREE.MeshPhysicalMaterial({ color: 0xff2e6e, roughness: 0.2, clearcoat: 1, emissive: 0x8a0f3c, emissiveIntensity: 0.4 }));
+    head.scale.setScalar(0.55);
+    head.rotation.z = Math.PI / 2;
+    head.position.x = 2.2;
+    arrow.add(head);
+    const fs = new THREE.Shape();
+    fs.moveTo(0, 0); fs.lineTo(-0.42, 0); fs.lineTo(-0.56, 0.2); fs.lineTo(-0.12, 0.2); fs.lineTo(0, 0);
+    const featherG = new THREE.ShapeGeometry(fs);
+    const featherM = new THREE.MeshPhysicalMaterial({ color: 0xf7a8c6, roughness: 0.45, sheen: 1, sheenColor: new THREE.Color(0xffffff), side: THREE.DoubleSide });
+    [0, 1, 2].forEach((k) => {
+      const f = new THREE.Mesh(featherG, featherM);
+      f.position.x = -0.68;
+      f.rotation.x = (k * Math.PI * 2) / 3;
+      arrow.add(f);
+    });
+    tuneEnv(arrow, 0.9);
+    cupid.add(arrow);
+  }
+  tuneEnv(heartRoot, 0.7);
+  const ARROW_DIR = V(1, -0.13, 0.32).normalize();
+  const arrowQ = new THREE.Quaternion().setFromUnitVectors(V(1, 0, 0), ARROW_DIR);
+  const cupidState = { heartIn: 0, arrowIn: 0, hit: false, released: false, releaseT: 0, pulse: 0, shake: 0, far: 4.2, onHit: null, onRelease: null };
+  const heartC = V(0, 0, 0), arrowEnd = V(0, 0, 0), rigO = V(0, 0, 0), launch = V(0, 0, 0), tmpV2 = V(0, 0, 0);
+  const flyQ = new THREE.Quaternion();
+  // fly-in bezier control points, relative to the aiming spot (the last point is the spot itself)
+  const FLY = [V(9, 4.5, -20), V(7, 3.2, 3), V(-4, -0.6, 2.5)];
+
+  // the little cupid. `rig` is in the arrow's frame (+X = towards the heart, arrow nock at x = -1.05);
+  // `torso` sits inside it but is counter-rotated so he always stays upright.
+  const rig = new THREE.Group();
+  const torso = new THREE.Group();
+  const UP = V(0, 1, 0), tmpL = V(0, 0, 0), tmpA = V(0, 0, 0), tmpC = V(0, 0, 0);
+  const limb = (m, a, b) => {
+    tmpL.subVectors(b, a);
+    const len = tmpL.length() || 1e-3;
+    m.position.addVectors(a, b).multiplyScalar(0.5);
+    m.quaternion.setFromUnitVectors(UP, tmpL.divideScalar(len));
+    m.scale.set(1, len, 1);
+  };
+  const BOW_R = 1.1, BOW_A = 1.0, BOW_GRIP = 0.5, DRAW = -1.0;
+  const bowTip = V(BOW_GRIP - BOW_R + BOW_R * Math.cos(BOW_A), BOW_R * Math.sin(BOW_A), 0);
+  const bowTipB = V(bowTip.x, -bowTip.y, 0);
+  const stringPt = V(0, 0, 0);
+  const cup = {};
+  {
+    const skin = new THREE.MeshPhysicalMaterial({ color: 0xffcfb8, roughness: 0.55, sheen: 0.6, sheenColor: new THREE.Color(0xffe4ea) });
+    const pink = new THREE.MeshPhysicalMaterial({ color: 0xf06ba0, roughness: 0.4, sheen: 0.8, sheenColor: new THREE.Color(0xffffff) });
+    const hair = new THREE.MeshPhysicalMaterial({ color: 0xf2c25a, roughness: 0.35, metalness: 0.2, clearcoat: 0.6 });
+    const dark = new THREE.MeshBasicMaterial({ color: 0x3a1d33 });
+    const blush = new THREE.MeshBasicMaterial({ color: 0xff8fb0, transparent: true, opacity: 0.7 });
+    const gold = new THREE.MeshPhysicalMaterial({ color: 0xe8b860, metalness: 0.85, roughness: 0.25, clearcoat: 1 });
+    const sph = (r, mat, x, y, z, sx = 1, sy = 1, sz = 1) => {
+      const m = new THREE.Mesh(new THREE.SphereGeometry(r, 24, 18), mat);
+      m.position.set(x, y, z); m.scale.set(sx, sy, sz);
+      torso.add(m);
+      return m;
+    };
+    // chibi head (big!), golden curls with one curl on top
+    const H = 0.27; // head centre height
+    sph(0.42, skin, 0, H, 0);
+    [[-0.12, 0.33, 0.17], [-0.12, 0.33, -0.17], [0.08, 0.38, 0], [-0.28, 0.2, 0], [0.16, 0.32, 0.2], [0.16, 0.32, -0.2],
+      [-0.26, 0.08, 0.26], [-0.26, 0.08, -0.26], [-0.08, 0.38, 0.02], [-0.3, 0.28, 0.13], [-0.3, 0.28, -0.13]]
+      .forEach(([x, y, z]) => sph(0.14, hair, x, H + y, z));
+    sph(0.09, hair, 0.12, H + 0.52, 0, 1.4, 0.8, 0.8);
+    // big sparkly eyes: dark iris + two white highlights each
+    const white = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    [0.15, -0.15].forEach((z) => {
+      sph(0.085, dark, 0.36, H + 0.03, z, 0.55, 1.15, 0.9);
+      sph(0.028, white, 0.41, H + 0.07, z + 0.025);
+      sph(0.014, white, 0.41, H - 0.01, z - 0.03);
+    });
+    // rosy cheeks + happy open smile
+    sph(0.085, blush, 0.33, H - 0.11, 0.25, 0.4, 0.7, 1);
+    sph(0.085, blush, 0.33, H - 0.11, -0.25, 0.4, 0.7, 1);
+    const mouthM = new THREE.MeshBasicMaterial({ color: 0xc23a6a });
+    const mouth = new THREE.Mesh(new THREE.SphereGeometry(0.06, 16, 12, 0, Math.PI * 2, Math.PI / 2, Math.PI / 2), mouthM);
+    mouth.position.set(0.4, H - 0.12, 0);
+    mouth.scale.set(0.5, 1, 1.2);
+    torso.add(mouth);
+    // small chubby body, pink sash with a heart, little legs
+    sph(0.25, skin, -0.03, -0.3, 0, 1, 1.1, 1);
+    const sash = new THREE.Mesh(new THREE.CylinderGeometry(0.255, 0.23, 0.17, 24), pink);
+    sash.position.set(-0.03, -0.46, 0);
+    torso.add(sash);
+    const chest = new THREE.Mesh(heartGeometry(), new THREE.MeshPhysicalMaterial({ color: 0xff2e6e, roughness: 0.25, clearcoat: 1 }));
+    chest.scale.setScalar(0.3);
+    chest.rotation.y = Math.PI / 2;
+    chest.position.set(0.24, -0.27, 0);
+    torso.add(chest);
+    cup.legs = [0.1, -0.1].map((z) => sph(0.095, skin, 0.03, -0.62, z, 1, 1.35, 1));
+    // wings
+    const ws = new THREE.Shape();
+    ws.moveTo(0, 0);
+    ws.quadraticCurveTo(-0.12, 0.55, -0.62, 0.66);
+    ws.quadraticCurveTo(-0.46, 0.42, -0.66, 0.34);
+    ws.quadraticCurveTo(-0.42, 0.18, -0.54, 0.02);
+    ws.quadraticCurveTo(-0.26, 0.02, 0, 0);
+    const wingG = new THREE.ShapeGeometry(ws, 12);
+    const wingM = new THREE.MeshPhysicalMaterial({ color: 0xfff0f6, roughness: 0.4, sheen: 1, sheenColor: new THREE.Color(0xffc6e0), side: THREE.DoubleSide, transparent: true, opacity: 0.95 });
+    cup.wings = [1, -1].map((side) => {
+      const pivot = new THREE.Group();
+      pivot.position.set(-0.18, -0.16, side * 0.1);
+      pivot.scale.setScalar(0.8);
+      pivot.add(new THREE.Mesh(wingG, wingM));
+      pivot.userData.side = side;
+      torso.add(pivot);
+      return pivot;
+    });
+    rig.add(torso);
+    // arms + hands (rig frame, re-aimed every frame)
+    const armG = new THREE.CylinderGeometry(0.065, 0.065, 1, 10);
+    cup.bowArm = new THREE.Mesh(armG, skin);
+    cup.drawArm = new THREE.Mesh(armG, skin);
+    cup.bowHand = new THREE.Mesh(new THREE.SphereGeometry(0.09, 16, 12), skin);
+    cup.drawHand = new THREE.Mesh(new THREE.SphereGeometry(0.09, 16, 12), skin);
+    rig.add(cup.bowArm, cup.drawArm, cup.bowHand, cup.drawHand);
+    // bow + string
+    const bow = new THREE.Mesh(new THREE.TorusGeometry(BOW_R, 0.035, 8, 48, BOW_A * 2), gold);
+    bow.rotation.z = -BOW_A;
+    bow.position.x = BOW_GRIP - BOW_R;
+    rig.add(bow);
+    const grip = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 0.26, 12), pink);
+    grip.position.x = BOW_GRIP;
+    rig.add(grip);
+    [bowTip, bowTipB].forEach((p) => { const k = new THREE.Mesh(new THREE.SphereGeometry(0.05, 12, 10), pink); k.position.copy(p); rig.add(k); });
+    const strM = new THREE.MeshBasicMaterial({ color: 0xfff3f8 });
+    const strG = new THREE.CylinderGeometry(0.012, 0.012, 1, 6);
+    cup.strA = new THREE.Mesh(strG, strM);
+    cup.strB = new THREE.Mesh(strG, strM);
+    rig.add(cup.strA, cup.strB);
+    tuneEnv(rig, 0.6);
+    cupid.add(rig);
+  }
+  const bowShoulder = V(0.04, -0.17, 0.18), drawShoulder = V(-0.02, -0.17, -0.18), gripPt = V(BOW_GRIP, 0, 0);
+  const torsoAt = (p, out) => out.copy(p).multiply(torso.scale).applyQuaternion(torso.quaternion).add(torso.position);
+  function aimCupid(aspect, halfW) {
+    // steeper shot on tall phones so cupid fits above-left of the heart
+    ARROW_DIR.set(1, -0.13 - 0.6 * clamp((1.4 - aspect) / 0.9), 0.32).normalize();
+    arrowQ.setFromUnitVectors(V(1, 0, 0), ARROW_DIR);
+    cupidState.far = clamp(halfW * 0.68, 2.3, 5.2);
+    cupidState.halfW = halfW;
+    const yaw = new THREE.Quaternion().setFromAxisAngle(UP, Math.atan2(-ARROW_DIR.z, ARROW_DIR.x) - 0.85); // turn his face towards the viewer
+    torso.quaternion.copy(arrowQ).invert().multiply(yaw);
+    torso.position.set(-0.5, -0.08, -0.32);
+    torso.scale.setScalar(1.25);
   }
 
   // ---------- 2. "Hi" bubble → photo particles ----------
@@ -456,6 +636,7 @@ export function createWorld(canvas, { photos }) {
     camera.updateProjectionMatrix();
     narrow = camera.aspect < 0.85;
     distK = camera.aspect < 1 ? clamp(0.82 / camera.aspect, 1, 1.9) : 1;
+    aimCupid(camera.aspect, 3.35 * camera.aspect * distK);
     const scale = renderer.domElement.height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
     if (hiPoints) { hiPoints.material.uniforms.uScale.value = scale; hiPoints.material.uniforms.uStart.value = narrow ? 0.78 : 1; }
     if (finPoints) finPoints.material.uniforms.uScale.value = scale;
@@ -549,6 +730,84 @@ export function createWorld(canvas, { photos }) {
       burst.material.opacity = clamp(burst.userData.life / 1.2);
     }
 
+    // cupid: heart floats out of the open box; scroll 0 → 0.32 flies the arrow through it
+    if (cupid.visible) {
+      const s = gift.scale.x, lift = smooth(clamp((p - 0.38) / 0.4));
+      heartC.set(0, giftY + (0.25 + cupidState.heartIn * 1.15) * s + lift * 1.4, 0.2);
+      const beatS = 1 + Math.pow(Math.max(0, Math.sin(t * 4.2)), 6) * 0.08 + beat.kick * 0.12 + cupidState.pulse;
+      heartRoot.position.copy(heartC);
+      heartRoot.scale.setScalar(Math.max(0.001, cupidState.heartIn * s * beatS));
+      heartRoot.rotation.set(0, Math.sin(t * 0.8) * 0.35 + lift * 2, Math.sin(t * 1.1) * 0.05);
+      heartGlow.material.opacity = 0.45 + beat.level * 0.3 + cupidState.pulse * 1.5;
+      // scroll 0 → 0.1: cupid draws the bow · 0.1: release · 0.1 → 0.34: arrow flies · 0.34: hit
+      const sc = s * 0.7, intro = cupidState.arrowIn;
+      const draw = 0.4 + 0.6 * smooth(clamp(p / 0.1)); // idle: half-drawn, aiming
+      const k = Math.pow(clamp((p - 0.1) / 0.24), 1.3);
+      if (!cupidState.released && p >= 0.1) {
+        cupidState.released = true;
+        cupidState.releaseT = t;
+        cupidState.onRelease && cupidState.onRelease();
+      } else if (cupidState.released && p < 0.095) cupidState.released = false;
+      const rel = cupidState.released, since = t - cupidState.releaseT;
+      arrowEnd.copy(heartC).addScaledVector(ARROW_DIR, -1.25 * sc); // heart sits on the front of the shaft
+      rigO.copy(arrowEnd).addScaledVector(ARROW_DIR, -cupidState.far * s);
+      const hop = rel ? Math.sin(Math.min(1, since * 1.6) * Math.PI) * 0.3 : 0;
+      const away = smooth(clamp((p - 0.4) / 0.35));
+      rig.position.copy(rigO);
+      rig.position.y += Math.sin(t * 2.2) * 0.08 + hop + away * 2.6;
+      rig.position.x -= away * 1.5;
+      rig.quaternion.copy(arrowQ);
+      if (intro < 1) {
+        // fly in out of the misty sky (top-right, far behind), swoop down and up into the aiming spot
+        const u = intro, iu = 1 - u, wx = Math.min(1, cupidState.halfW / 4);
+        const b0 = iu * iu * iu, b1 = 3 * iu * iu * u, b2 = 3 * iu * u * u;
+        rig.position.x += (FLY[0].x * b0 + FLY[1].x * b1 + FLY[2].x * b2) * wx;
+        rig.position.y += FLY[0].y * b0 + FLY[1].y * b1 + FLY[2].y * b2;
+        rig.position.z += FLY[0].z * b0 + FLY[1].z * b1 + FLY[2].z * b2;
+        // face the way he's flying, then turn to aim at the heart
+        const d0 = 3 * iu * iu, d1 = 6 * iu * u, d2 = 3 * u * u;
+        tmpV2.set(
+          ((FLY[1].x - FLY[0].x) * d0 + (FLY[2].x - FLY[1].x) * d1 - FLY[2].x * d2) * wx, 0,
+          (FLY[1].z - FLY[0].z) * d0 + (FLY[2].z - FLY[1].z) * d1 - FLY[2].z * d2);
+        flyQ.setFromAxisAngle(UP, Math.atan2(-tmpV2.z, tmpV2.x));
+        rig.quaternion.copy(flyQ).slerp(arrowQ, smooth(clamp((u - 0.55) / 0.45)));
+      }
+      rig.scale.setScalar(sc);
+      rig.visible = intro > 0.001;
+      // bowstring: pulled back with the arrow, then twangs after release
+      stringPt.set(rel ? Math.sin(since * 45) * 0.16 * Math.exp(-since * 7) : DRAW * draw, 0, 0);
+      limb(cup.strA, bowTip, stringPt);
+      limb(cup.strB, stringPt, bowTipB);
+      cup.bowHand.position.copy(gripPt);
+      if (rel) cup.drawHand.position.set(DRAW * 0.85, 0.14, -0.12); // follow-through by the cheek
+      else cup.drawHand.position.copy(stringPt);
+      limb(cup.bowArm, torsoAt(bowShoulder, tmpA), gripPt);
+      limb(cup.drawArm, torsoAt(drawShoulder, tmpC), cup.drawHand.position);
+      const flap = Math.sin(t * (intro < 1 ? 26 : 14)) * (intro < 1 ? 0.5 : 0.35);
+      cup.wings.forEach((w) => { w.rotation.set(0, w.userData.side * (0.6 + flap), 0.15); });
+      cup.legs.forEach((l, i) => { l.position.x = 0.03 + Math.sin(t * 5 + i * Math.PI) * 0.04; });
+      // arrow: rides on the bow until released, then flies to the heart
+      if (!rel) {
+        arrow.position.copy(rig.position).add(tmpV2.set((1.05 + stringPt.x) * sc, 0, 0).applyQuaternion(rig.quaternion));
+        arrow.quaternion.copy(rig.quaternion);
+      } else {
+        launch.copy(rigO).addScaledVector(ARROW_DIR, (1.05 + DRAW) * sc);
+        launch.y += Math.sin(t * 2.2) * 0.08;
+        arrow.position.lerpVectors(launch, arrowEnd, k);
+        arrow.quaternion.copy(arrowQ);
+      }
+      if (cupidState.shake > 0) arrow.rotateZ(Math.sin(t * 60) * cupidState.shake * 0.08);
+      arrow.scale.setScalar(sc);
+      arrow.visible = rig.visible;
+      if (!cupidState.hit && rel && k >= 0.999) {
+        cupidState.hit = true;
+        gsap.fromTo(cupidState, { pulse: 0.4 }, { pulse: 0, duration: 1.1, ease: 'elastic.out(1, 0.35)' });
+        gsap.fromTo(cupidState, { shake: 1 }, { shake: 0, duration: 0.7, ease: 'power2.out' });
+        fireBurst(heartC);
+        cupidState.onHit && cupidState.onHit();
+      } else if (cupidState.hit && k < 0.85) cupidState.hit = false; // scrolled back up: re-arm
+    }
+
     // hi
     const mix = clamp((p - 1.1) / 0.32);
     bubble.position.y = Math.sin(t * 1.4) * 0.08;
@@ -627,6 +886,8 @@ export function createWorld(canvas, { photos }) {
     debug: () => ({ p, fin: !!finPoints, op: finPoints && finPoints.material.uniforms.uOpacity.value, mix: finPoints && finPoints.material.uniforms.uMix.value, n: finPoints && finPoints.geometry.attributes.position.count, narrow, distK, cam: camera.position.toArray().map((v) => +v.toFixed(1)) }),
     setBeat(b) { beat.level = b.level; beat.kick = b.kick; },
     setTheme,
+    onArrowHit(fn) { cupidState.onHit = fn; },
+    onArrowRelease(fn) { cupidState.onRelease = fn; },
     jump(v) { target = p = v; },
     shakeGift() {
       gsap.fromTo(gift.rotation, { z: 0 }, { z: 0.12, duration: 0.07, yoyo: true, repeat: 5, ease: 'sine.inOut', onComplete: () => { gift.rotation.z = 0; } });
@@ -645,7 +906,10 @@ export function createWorld(canvas, { photos }) {
         .to(giftGlow.material, { opacity: 1, duration: 0.3 }, 'pop')
         .to(giftGlow.scale, { x: 7, y: 7, duration: 1.2, ease: 'expo.out' }, 'pop')
         .to(giftGlow.scale, { x: 3.2, y: 3.2, duration: 1.4, ease: 'sine.inOut' }, 'pop+=1.2')
-        .to(giftGlow.material, { opacity: 0.75, duration: 1.4 }, 'pop+=1.2');
+        .to(giftGlow.material, { opacity: 0.75, duration: 1.4 }, 'pop+=1.2')
+        .call(() => { cupid.visible = true; }, null, 'pop+=0.35')
+        .to(cupidState, { heartIn: 1, duration: 1.3, ease: 'back.out(1.8)' }, 'pop+=0.35')
+        .to(cupidState, { arrowIn: 1, duration: 3, ease: 'sine.inOut' }, 'pop+=0.8');
       return tl;
     },
   };

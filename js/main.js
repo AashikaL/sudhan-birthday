@@ -30,6 +30,14 @@ function setTheme(dark) {
 setTheme(localStorage.getItem('theme') === 'dark');
 $('#themeBtn').addEventListener('click', () => { pop(); setTheme(!root.classList.contains('dark')); });
 
+// ---------- cupid lets the arrow fly, and it hits the heart ----------
+world.onArrowRelease(() => pop());
+world.onArrowHit(() => {
+  sparkle();
+  pop();
+  confettiBurst({ particleCount: 70, spread: 80, startVelocity: 32, scalar: 0.9, origin: { y: 0.5 }, colors: ['#f06ba0', '#f7a8c6', '#ff4f8b', '#ffffff'] });
+});
+
 // ---------- music beat → visuals ----------
 let lastT = performance.now();
 gsap.ticker.add(() => {
